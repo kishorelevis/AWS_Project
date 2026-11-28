@@ -1,0 +1,196 @@
+# Mirrors CircleCI workflow: production-pipeline / job: build-and-deploy-production
+# All action references are pinned to a specific release version.
+name: Production deployment
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  id-token: write # required for GitHub OIDC with AWS
+
+jobs:
+  build-and-deploy-production:
+    name: build-and-deploy-production
+    runs-on: ubuntu-latest
+
+    # Replaces the CircleCI `hold-for-approval` approval job.
+    # TODO: Configure the `production` Environment with required reviewers in
+    #       Settings > Environments; this job pauses there for manual approval.
+    #       It also maps the CircleCI `aws-production` / `slack-notifications` contexts.
+    environment: production
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: laravel_test
+          MYSQL_ROOT_PASSWORD: dummy_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pdummy_password"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      # CircleCI image cimg/php:8.2-node supplied PHP 8.2, Composer and Node.
+      # TODO: Node version was not pinned in CircleCI; the runner default is used here.
+      - name: Set up PHP 8.2 with Composer
+        uses: shivammathur/setup-php@2.40.0
+        with:
+          php-version: '8.2'
+          tools: composer
+
+      # No equivalent of CircleCI setup_remote_docker is needed: GitHub-hosted
+      # ubuntu runners already provide a usable Docker daemon.
+
+      - name: Notify Slack - pipeline started
+        if: always()
+        env:
+          SLACK_ACCESS_TOKEN: ${{ secrets.SLACK_ACCESS_TOKEN }}
+          SLACK_DEFAULT_CHANNEL: ${{ secrets.SLACK_DEFAULT_CHANNEL }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          BRANCH: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          payload=$(jq -n \
+            --arg channel "$SLACK_DEFAULT_CHANNEL" \
+            --arg text ":rocket: *Pipeline started* for \`$REPO_NAME\` on branch \`$BRANCH\` by $ACTOR" \
+            '{channel: $channel, blocks: [{type: "section", text: {type: "mrkdwn", text: $text}}]}')
+          response=$(curl -sS -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_ACCESS_TOKEN" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            --data "$payload")
+          echo "$response" | jq -e '.ok == true' > /dev/null
+
+      - name: Install system tools (jq, zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq zip unzip curl
+
+      - name: Restore Composer cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: vendor
+          key: composer-v1-${{ hashFiles('composer.lock') }}
+
+      - name: Install PHP dependencies (Composer)
+        run: composer install --no-interaction --prefer-dist --optimize-autoloader
+
+      - name: Prepare Laravel environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+          # use jq to read the app version from composer.json
+          APP_VERSION=$(jq -r '.version // "0.0.0"' composer.json)
+          # GITHUB_ENV replaces CircleCI's BASH_ENV (no `export` prefix here).
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+      - name: Install and build frontend assets
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Laravel tests
+        env:
+          DB_CONNECTION: mysql
+          DB_HOST: 127.0.0.1
+          DB_DATABASE: laravel_test
+          DB_USERNAME: root
+          DB_PASSWORD: dummy_password
+        run: php artisan test
+
+      - name: Build Docker image
+        run: docker build -t my-app:${GITHUB_SHA} .
+
+      - name: Create deployment artifact
+        run: |
+          composer install --no-dev --optimize-autoloader --no-interaction
+          mkdir -p artifacts
+          zip -r artifacts/my-app-${GITHUB_SHA}.zip . \
+            -x ".git/*" "node_modules/*" "tests/*" ".env" "artifacts/*"
+
+      - name: Store artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: my-app-${{ github.sha }}
+          path: artifacts
+
+      # Replaces the CircleCI aws-cli orb and its static access keys.
+      # TODO: Store the OIDC IAM role ARN as the `AWS_ROLE_ARN` secret.
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-arn: ${{ secrets.AWS_ROLE_ARN }}
+          # TODO: CircleCI context supplied AWS_DEFAULT_REGION; stored here as an
+          #       Environment variable. Use a secret instead if that is preferred.
+          aws-region: ${{ vars.AWS_DEFAULT_REGION }}
+
+      - name: Upload artifact to S3
+        env:
+          S3_BUCKET: my-company-artifacts-production
+        run: |
+          aws s3 cp artifacts/my-app-${GITHUB_SHA}.zip \
+            s3://$S3_BUCKET/production/my-app-${GITHUB_SHA}.zip
+
+      - name: Trigger CodeDeploy deployment and wait for result
+        env:
+          S3_BUCKET: my-company-artifacts-production
+          CODEDEPLOY_APP: my-app-production
+          CODEDEPLOY_GROUP: my-app-production-group
+        run: |
+          DEPLOYMENT_ID=$(aws deploy create-deployment \
+            --application-name "$CODEDEPLOY_APP" \
+            --deployment-group-name "$CODEDEPLOY_GROUP" \
+            --s3-location bucket=$S3_BUCKET,key=production/my-app-${GITHUB_SHA}.zip,bundleType=zip \
+            --description "GitHub Actions build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA})" \
+            | jq -r '.deploymentId')
+          echo "Deployment ID: $DEPLOYMENT_ID"
+          aws deploy wait deployment-successful --deployment-id "$DEPLOYMENT_ID"
+
+      # TODO: CircleCI used the slack orb template `basic_success_1`; its exact
+      #       message is not defined in the config. Replace this text if needed.
+      - name: Notify Slack - success
+        if: success()
+        env:
+          SLACK_ACCESS_TOKEN: ${{ secrets.SLACK_ACCESS_TOKEN }}
+          SLACK_DEFAULT_CHANNEL: ${{ secrets.SLACK_DEFAULT_CHANNEL }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          payload=$(jq -n \
+            --arg channel "$SLACK_DEFAULT_CHANNEL" \
+            --arg text "Pipeline succeeded for \`$REPO_NAME\` on \`$BRANCH\` ($GITHUB_SHA)" \
+            '{channel: $channel, text: $text}')
+          response=$(curl -sS -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_ACCESS_TOKEN" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            --data "$payload")
+          echo "$response" | jq -e '.ok == true' > /dev/null
+
+      # TODO: CircleCI used the slack orb template `basic_fail_1`; its exact
+      #       message is not defined in the config. Replace this text if needed.
+      - name: Notify Slack - failure
+        if: failure()
+        env:
+          SLACK_ACCESS_TOKEN: ${{ secrets.SLACK_ACCESS_TOKEN }}
+          SLACK_DEFAULT_CHANNEL: ${{ secrets.SLACK_DEFAULT_CHANNEL }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          payload=$(jq -n \
+            --arg channel "$SLACK_DEFAULT_CHANNEL" \
+            --arg text "Pipeline failed for \`$REPO_NAME\` on \`$BRANCH\` ($GITHUB_SHA)" \
+            '{channel: $channel, text: $text}')
+          response=$(curl -sS -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_ACCESS_TOKEN" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            --data "$payload")
+          echo "$response" | jq -e '.ok == true' > /dev/null
