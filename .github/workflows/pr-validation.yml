@@ -1,0 +1,163 @@
+# Mirrors CircleCI workflow: pr-validate / job: build-and-validate
+# All action references are pinned to a specific release version.
+name: PR validation
+
+# CircleCI ran this job on PRs/feature branches and ignored pushes to develop and main.
+# TODO: Confirm whether push events on feature branches should also be validated,
+#       or remove the `push` block below to keep PR events only.
+on:
+  pull_request:
+  push:
+    branches-ignore:
+      - develop
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-validate:
+    name: build-and-validate
+    runs-on: ubuntu-latest
+
+    # Equivalent of the CircleCI cimg/mysql:8.0 sidecar in the ubuntu-docker executor.
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: laravel_test
+          MYSQL_ROOT_PASSWORD: dummy_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pdummy_password"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      # CircleCI image cimg/php:8.2-node supplied PHP 8.2, Composer and Node.
+      # TODO: Node version was not pinned in CircleCI; the runner default is used here.
+      - name: Set up PHP 8.2 with Composer
+        uses: shivammathur/setup-php@2.40.0
+        with:
+          php-version: '8.2'
+          tools: composer
+
+      # No equivalent of CircleCI setup_remote_docker is needed: GitHub-hosted
+      # ubuntu runners already provide a usable Docker daemon.
+
+      - name: Notify Slack - pipeline started
+        if: always()
+        env:
+          SLACK_ACCESS_TOKEN: ${{ secrets.SLACK_ACCESS_TOKEN }}
+          SLACK_DEFAULT_CHANNEL: ${{ secrets.SLACK_DEFAULT_CHANNEL }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          BRANCH: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          payload=$(jq -n \
+            --arg channel "$SLACK_DEFAULT_CHANNEL" \
+            --arg text ":rocket: *Pipeline started* for \`$REPO_NAME\` on branch \`$BRANCH\` by $ACTOR" \
+            '{channel: $channel, blocks: [{type: "section", text: {type: "mrkdwn", text: $text}}]}')
+          response=$(curl -sS -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_ACCESS_TOKEN" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            --data "$payload")
+          echo "$response" | jq -e '.ok == true' > /dev/null
+
+      - name: Install system tools (jq, zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq zip unzip curl
+
+      - name: Restore Composer cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: vendor
+          key: composer-v1-${{ hashFiles('composer.lock') }}
+
+      - name: Install PHP dependencies (Composer)
+        run: composer install --no-interaction --prefer-dist --optimize-autoloader
+
+      - name: Prepare Laravel environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+          # use jq to read the app version from composer.json
+          APP_VERSION=$(jq -r '.version // "0.0.0"' composer.json)
+          # GITHUB_ENV replaces CircleCI's BASH_ENV (no `export` prefix here).
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+      - name: Install and build frontend assets
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Laravel tests
+        env:
+          DB_CONNECTION: mysql
+          DB_HOST: 127.0.0.1
+          DB_DATABASE: laravel_test
+          DB_USERNAME: root
+          DB_PASSWORD: dummy_password
+        run: php artisan test
+
+      - name: Build Docker image
+        run: docker build -t my-app:${GITHUB_SHA} .
+
+      - name: Create deployment artifact
+        run: |
+          composer install --no-dev --optimize-autoloader --no-interaction
+          mkdir -p artifacts
+          zip -r artifacts/my-app-${GITHUB_SHA}.zip . \
+            -x ".git/*" "node_modules/*" "tests/*" ".env" "artifacts/*"
+
+      - name: Store artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: my-app-${{ github.sha }}
+          path: artifacts
+
+      # TODO: CircleCI used the slack orb template `basic_success_1`; its exact
+      #       message is not defined in the config. Replace this text if needed.
+      - name: Notify Slack - success
+        if: success()
+        env:
+          SLACK_ACCESS_TOKEN: ${{ secrets.SLACK_ACCESS_TOKEN }}
+          SLACK_DEFAULT_CHANNEL: ${{ secrets.SLACK_DEFAULT_CHANNEL }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          payload=$(jq -n \
+            --arg channel "$SLACK_DEFAULT_CHANNEL" \
+            --arg text "Pipeline succeeded for \`$REPO_NAME\` on \`$BRANCH\` ($GITHUB_SHA)" \
+            '{channel: $channel, text: $text}')
+          response=$(curl -sS -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_ACCESS_TOKEN" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            --data "$payload")
+          echo "$response" | jq -e '.ok == true' > /dev/null
+
+      # TODO: CircleCI used the slack orb template `basic_fail_1`; its exact
+      #       message is not defined in the config. Replace this text if needed.
+      - name: Notify Slack - failure
+        if: failure()
+        env:
+          SLACK_ACCESS_TOKEN: ${{ secrets.SLACK_ACCESS_TOKEN }}
+          SLACK_DEFAULT_CHANNEL: ${{ secrets.SLACK_DEFAULT_CHANNEL }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          payload=$(jq -n \
+            --arg channel "$SLACK_DEFAULT_CHANNEL" \
+            --arg text "Pipeline failed for \`$REPO_NAME\` on \`$BRANCH\` ($GITHUB_SHA)" \
+            '{channel: $channel, text: $text}')
+          response=$(curl -sS -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_ACCESS_TOKEN" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            --data "$payload")
+          echo "$response" | jq -e '.ok == true' > /dev/null
