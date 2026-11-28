@@ -1,0 +1,231 @@
+# DUMMY CircleCI config for migration practice.
+# All names, IDs and values are fake placeholders.
+# Place at: .circleci/config.yml
+version: 2.1
+
+orbs:
+  slack: circleci/slack@4.12.5
+  aws-cli: circleci/aws-cli@4.1.3
+
+# ---------------------------------------------------------------
+# Reusable executors (Docker on an Ubuntu-based image)
+# ---------------------------------------------------------------
+executors:
+  ubuntu-docker:
+    docker:
+      - image: cimg/php:8.2-node      # Ubuntu-based image with PHP 8.2, Composer and Node
+      - image: cimg/mysql:8.0         # database for Laravel tests
+        environment:
+          MYSQL_DATABASE: laravel_test
+          MYSQL_ROOT_PASSWORD: dummy_password
+    resource_class: medium
+
+# ---------------------------------------------------------------
+# Reusable commands
+# ---------------------------------------------------------------
+commands:
+  notify-start:
+    steps:
+      - slack:
+          event: always
+          custom: |
+            {
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": ":rocket: *Pipeline started* for `$CIRCLE_PROJECT_REPONAME` on branch `$CIRCLE_BRANCH` by $CIRCLE_USERNAME"
+                  }
+                }
+              ]
+            }
+
+  build-and-test:
+    steps:
+      - run:
+          name: Install system tools (jq, zip)
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y jq zip unzip curl
+      - restore_cache:
+          keys:
+            - composer-v1-{{ checksum "composer.lock" }}
+      - run:
+          name: Install PHP dependencies (Composer)
+          command: composer install --no-interaction --prefer-dist --optimize-autoloader
+      - save_cache:
+          key: composer-v1-{{ checksum "composer.lock" }}
+          paths:
+            - vendor
+      - run:
+          name: Prepare Laravel environment
+          command: |
+            cp .env.example .env
+            php artisan key:generate
+            # use jq to read the app version from composer.json
+            APP_VERSION=$(jq -r '.version // "0.0.0"' composer.json)
+            echo "export APP_VERSION=$APP_VERSION" >> $BASH_ENV
+      - run:
+          name: Install and build frontend assets
+          command: |
+            npm ci
+            npm run build
+      - run:
+          name: Run Laravel tests
+          command: php artisan test
+          environment:
+            DB_CONNECTION: mysql
+            DB_HOST: 127.0.0.1
+            DB_DATABASE: laravel_test
+            DB_USERNAME: root
+            DB_PASSWORD: dummy_password
+      - run:
+          name: Build Docker image
+          command: docker build -t my-app:${CIRCLE_SHA1} .
+      - run:
+          name: Create deployment artifact
+          command: |
+            composer install --no-dev --optimize-autoloader --no-interaction
+            mkdir -p artifacts
+            zip -r artifacts/my-app-${CIRCLE_SHA1}.zip . \
+              -x ".git/*" "node_modules/*" "tests/*" ".env" "artifacts/*"
+      - store_artifacts:
+          path: artifacts
+
+  deploy-to-aws:
+    parameters:
+      environment:
+        type: string
+      bucket:
+        type: string
+      codedeploy-app:
+        type: string
+      codedeploy-group:
+        type: string
+    steps:
+      - aws-cli/setup:
+          # Uses AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY from the context
+          aws_access_key_id: AWS_ACCESS_KEY_ID
+          aws_secret_access_key: AWS_SECRET_ACCESS_KEY
+          region: AWS_DEFAULT_REGION
+      - run:
+          name: Upload artifact to S3
+          command: |
+            aws s3 cp artifacts/my-app-${CIRCLE_SHA1}.zip \
+              s3://<< parameters.bucket >>/<< parameters.environment >>/my-app-${CIRCLE_SHA1}.zip
+      - run:
+          name: Trigger CodeDeploy deployment and wait for result
+          command: |
+            DEPLOYMENT_ID=$(aws deploy create-deployment \
+              --application-name << parameters.codedeploy-app >> \
+              --deployment-group-name << parameters.codedeploy-group >> \
+              --s3-location bucket=<< parameters.bucket >>,key=<< parameters.environment >>/my-app-${CIRCLE_SHA1}.zip,bundleType=zip \
+              --description "CircleCI build ${CIRCLE_BUILD_NUM} (${CIRCLE_SHA1})" \
+              | jq -r '.deploymentId')
+            echo "Deployment ID: $DEPLOYMENT_ID"
+            aws deploy wait deployment-successful --deployment-id "$DEPLOYMENT_ID"
+
+# ---------------------------------------------------------------
+# Jobs
+# ---------------------------------------------------------------
+jobs:
+  # 1) Runs on pull requests / feature branches: review and validate only
+  build-and-validate:
+    executor: ubuntu-docker
+    steps:
+      - checkout
+      - setup_remote_docker
+      - notify-start
+      - build-and-test
+      - slack/notify:
+          event: pass
+          template: basic_success_1
+      - slack/notify:
+          event: fail
+          template: basic_fail_1
+
+  # 2) Staging: runs on the develop branch
+  build-and-deploy-staging:
+    executor: ubuntu-docker
+    steps:
+      - checkout
+      - setup_remote_docker
+      - notify-start
+      - build-and-test
+      - deploy-to-aws:
+          environment: staging
+          bucket: my-company-artifacts-staging
+          codedeploy-app: my-app-staging
+          codedeploy-group: my-app-staging-group
+      - slack/notify:
+          event: pass
+          template: basic_success_1
+      - slack/notify:
+          event: fail
+          template: basic_fail_1
+
+  # 3) Production: runs on the main branch after manual approval
+  build-and-deploy-production:
+    executor: ubuntu-docker
+    steps:
+      - checkout
+      - setup_remote_docker
+      - notify-start
+      - build-and-test
+      - deploy-to-aws:
+          environment: production
+          bucket: my-company-artifacts-production
+          codedeploy-app: my-app-production
+          codedeploy-group: my-app-production-group
+      - slack/notify:
+          event: pass
+          template: basic_success_1
+      - slack/notify:
+          event: fail
+          template: basic_fail_1
+
+# ---------------------------------------------------------------
+# Workflows
+# Contexts hold the secrets (set in CircleCI, not in this file):
+#   aws-staging     -> AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION
+#   aws-production  -> AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION
+#   slack-notifications -> SLACK_ACCESS_TOKEN, SLACK_DEFAULT_CHANNEL
+# ---------------------------------------------------------------
+workflows:
+  pr-validate:
+    jobs:
+      - build-and-validate:
+          context: slack-notifications
+          filters:
+            branches:
+              ignore:
+                - develop
+                - main
+
+  staging-pipeline:
+    jobs:
+      - build-and-deploy-staging:
+          context:
+            - aws-staging
+            - slack-notifications
+          filters:
+            branches:
+              only: develop
+
+  production-pipeline:
+    jobs:
+      - hold-for-approval:
+          type: approval
+          filters:
+            branches:
+              only: main
+      - build-and-deploy-production:
+          requires:
+            - hold-for-approval
+          context:
+            - aws-production
+            - slack-notifications
+          filters:
+            branches:
+              only: main
